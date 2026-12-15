@@ -320,6 +320,12 @@ func main() {
 		if r <= 0 {
 			break
 		}
+		// Consume edit shortcuts before TranslateMessage can generate a second
+		// edit or insert a control character into the classic EDIT control.
+		if msg.hwnd == edit && msg.msg == wmKeydown && !editComposing &&
+			handleSearchShortcut(edit, msg.wparam) {
+			continue
+		}
 		if person.window != 0 && call(user32, "IsDialogMessageW", person.window, uintptr(unsafe.Pointer(&msg))) != 0 {
 			continue
 		}
@@ -674,7 +680,7 @@ func editWndProc(h uintptr, m uint32, w, l uintptr) uintptr {
 			selectNext(1)
 			return 0
 		case vkReturn:
-			executeSelected(call(user32, "GetKeyState", 0x11)&0x8000 != 0)
+			executeSelected(keyDown(vkControl))
 			return 0
 		}
 	case wmChar:
