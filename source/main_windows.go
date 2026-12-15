@@ -15,7 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -115,6 +114,8 @@ const (
 	wmSetFocus     = 0x0007
 	wmPaint        = 0x000F
 	wmClose        = 0x0010
+	wmEndSession   = 0x0016
+	wmDeviceChange = 0x0219
 	wmErase        = 0x0014
 	wmCommand      = 0x0111
 	wmTimer        = 0x0113
@@ -130,6 +131,7 @@ const (
 	wmIndex        = wmApp + 3
 	wmReveal       = wmApp + 4
 	wmPublished    = wmApp + 5
+	wmIcons        = wmApp + 6
 	wsPopup        = 0x80000000
 	wsChild        = 0x40000000
 	wsVisible      = 0x10000000
@@ -150,7 +152,6 @@ const (
 	idExit         = 3
 	idStartup      = 4
 	idTimerSearch  = 1
-	idTimerRefresh = 2
 )
 
 var (
@@ -167,6 +168,7 @@ var (
 	searchErr                                        string
 	hotkeyName                                       = "Alt + Space"
 	indexDir, appsIndex, filesIndex                  string
+	indexer                                          *indexService
 	generation                                       atomic.Uint64
 	scanCount                                        atomic.Int64
 	scanning                                         atomic.Bool
@@ -297,10 +299,10 @@ func main() {
 			notify("Alt + Space занят. Используется Ctrl + Alt + Space.")
 		}
 	}
+	indexer = startIndexer(filepath.Join(indexDir, "index-v2.sqlite3"), appsIndex, filesIndex)
+	defer indexer.close()
 	go searchWorker()
-	startIndex(!indexed.Load())
-	// Cached index is available immediately. Refresh on startup and once per hour.
-	call(user32, "SetTimer", hwnd, idTimerRefresh, 60*60*1000, 0)
+	go iconWorker()
 	background := false
 	for _, a := range os.Args[1:] {
 		if a == "--background" {
@@ -363,9 +365,7 @@ func skipEntry(path string, d fs.DirEntry) bool {
 		return false
 	}
 	// Skip caches, system directories, and junctions; don't traverse system infrastructure.
-	name := strings.ToLower(d.Name())
-	switch name {
-	case "$recycle.bin", "system volume information", "windows", "$windows.~bt", "$windows.~ws", "programdata", "appdata", "windowsapps", "$winreagent", "recovery", "config.msi", ".git", "node_modules", ".cache", ".venv", "__pycache__":
+	if excludedDirectory(d.Name()) {
 		return true
 	}
 	// Start menu is separately indexed; Program Files are scanned so portable and installed executables are found.
@@ -377,75 +377,14 @@ func skipEntry(path string, d fs.DirEntry) bool {
 	}
 	return false
 }
+func excludedDirectory(name string) bool {
+	switch strings.ToLower(name) {
+	case "$recycle.bin", "system volume information", "windows", "$windows.~bt", "$windows.~ws", "programdata", "appdata", "windowsapps", "$winreagent", "recovery", "config.msi", ".git", "node_modules", ".cache", ".venv", "__pycache__":
+		return true
+	}
+	return false
+}
 func skipApp(path string, d fs.DirEntry) bool { return d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 }
-func publish(path string, roots []indexRoot, skip func(string, fs.DirEntry) bool, onProgress func(int)) (indexStats, error) {
-	tmp := path + ".tmp"
-	f, e := os.Create(tmp)
-	if e != nil {
-		return indexStats{}, e
-	}
-	stats, e := writeIndex(f, roots, skip, shutdown.Load, onProgress)
-	ce := f.Close()
-	if e == nil {
-		e = ce
-	}
-	if e != nil {
-		os.Remove(tmp)
-		return stats, e
-	}
-	// An active search may be reading the old snapshot. Replace atomically, retry on sharing errors.
-	for i := 0; i < 30; i++ {
-		e = os.Rename(tmp, path)
-		if e == nil {
-			return stats, nil
-		}
-		if shutdown.Load() {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	os.Remove(tmp)
-	return stats, e
-}
-func startIndex(initial bool) {
-	if !scanning.CompareAndSwap(false, true) {
-		return
-	}
-	scanCount.Store(0)
-	indexStatus.Store("")
-	post(wmIndex)
-	go func() {
-		// Lower indexer I/O priority via background thread mode, when supported.
-		runtime.LockOSThread()
-		thread := call(kernel32, "GetCurrentThread")
-		changed := call(kernel32, "SetThreadPriority", thread, 0x00010000) != 0
-		defer func() {
-			if changed {
-				call(kernel32, "SetThreadPriority", thread, 0x00020000)
-			}
-			runtime.UnlockOSThread()
-		}()
-		_, appErr := publish(appsIndex, appRoots(), skipApp, nil)
-		if appErr == nil {
-			post(wmPublished)
-		}
-		stats, e := publish(filesIndex, fixedRoots(), skipEntry, func(n int) { scanCount.Store(int64(n)); post(wmIndex) })
-		scanCount.Store(int64(stats.Count))
-		if e == nil {
-			indexed.Store(true)
-			indexStatus.Store(fmt.Sprintf("Индекс: %s объектов", groupNumber(int64(stats.Count))))
-		} else if !shutdown.Load() {
-			indexStatus.Store("Не удалось обновить индекс")
-		}
-		scanning.Store(false)
-		post(wmPublished)
-		// Release unused heap pages back to the OS after the one-time directory walk.
-		if !shutdown.Load() {
-			debug.FreeOSMemory()
-		}
-	}()
-	_ = initial
-}
 func groupNumber(n int64) string {
 	s := fmt.Sprint(n)
 	var out strings.Builder
@@ -463,7 +402,7 @@ func searchWorker() {
 			return
 		}
 		cancel := func() bool { return generation.Load() != req.gen || shutdown.Load() }
-		r, e := makeResults([]string{appsIndex, filesIndex}, req.q, cancel)
+		r, e := makeResultsWith(indexer.search, req.q, cancel)
 		if cancel() {
 			continue
 		}
@@ -569,6 +508,7 @@ func hideWindow() {
 	}
 	visible = false
 	generation.Add(1)
+	clearResultIcons()
 	call(user32, "KillTimer", hwnd, idTimerSearch)
 	call(user32, "ShowWindow", hwnd, 0)
 	results = nil
@@ -737,6 +677,7 @@ func wndProc(h uintptr, m uint32, w, l uintptr) uintptr {
 		if l == edit && ((w>>16)&0xffff) == 0x300 && !suppressEdit && visible {
 			query = editText()
 			results = nil
+			clearResultIcons()
 			selection = 0
 			scheduleSearch()
 			resize(false)
@@ -748,10 +689,6 @@ func wndProc(h uintptr, m uint32, w, l uintptr) uintptr {
 		case idTimerSearch:
 			call(user32, "KillTimer", hwnd, idTimerSearch)
 			dispatchSearch()
-		case idTimerRefresh:
-			if !visible {
-				startIndex(false)
-			}
 		}
 		return 0
 	case wmResults:
@@ -765,12 +702,16 @@ func wndProc(h uintptr, m uint32, w, l uintptr) uintptr {
 				results = append(results[:maxVisibleRows-1], last)
 			}
 			selection = 0
+			requestResultIcons(resp.gen, results)
 			if resp.err != nil {
 				searchErr = "Часть индекса недоступна."
 			}
 			resize(false)
 			invalid()
 		}
+		return 0
+	case wmIcons:
+		applyResultIcons()
 		return 0
 	case wmIndex:
 		if visible {
@@ -821,8 +762,23 @@ func wndProc(h uintptr, m uint32, w, l uintptr) uintptr {
 	case wmClose:
 		hideWindow()
 		return 0
+	case wmEndSession:
+		if w != 0 {
+			call(user32, "DestroyWindow", h)
+		}
+		return 0
+	case wmDeviceChange:
+		if indexer != nil && (w == 0x8000 || w == 0x8004) && l != 0 {
+			header := (*[3]uint32)(unsafe.Pointer(l))
+			if header[0] >= 12 && header[1] == 2 { // DBT_DEVTYP_VOLUME
+				indexer.requestRefresh()
+			}
+		}
+		return 1
 	case wmDestroy:
 		shutdown.Store(true)
+		clearResultIcons()
+		discardPendingIcons()
 		call(user32, "UnregisterHotKey", h, 1)
 		if trayAdded {
 			call(shell32, "Shell_NotifyIconW", nimDelete, uintptr(unsafe.Pointer(&trayData)))
@@ -907,7 +863,7 @@ func trayMenu() {
 			showWindow()
 		}
 	case idRefresh:
-		startIndex(false)
+		indexer.requestRefresh()
 	case idStartup:
 		toggleStartup()
 	case idExit:
@@ -1072,7 +1028,9 @@ func paint(h uintptr) {
 		if i == selection {
 			c = accent
 		}
-		iconAt(mem, r.Kind, dpi(26), y+dpi(12), c)
+		if !drawResultIcon(mem, i, dpi(26), y+dpi(12), dpi(26)) {
+			iconAt(mem, r.Kind, dpi(26), y+dpi(12), c)
+		}
 		f := mainFont
 		if i == selection {
 			f = boldFont

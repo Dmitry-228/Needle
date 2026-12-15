@@ -424,6 +424,12 @@ func browserURL(q string) (string, bool) {
 	return u.String(), true
 }
 func makeResults(paths []string, q string, canceled func() bool) ([]result, error) {
+	return makeResultsWith(func(q string, limit int, canceled func() bool) ([]result, error) {
+		return searchIndexes(paths, q, limit, canceled)
+	}, q, canceled)
+}
+
+func makeResultsWith(search func(string, int, func() bool) ([]result, error), q string, canceled func() bool) ([]result, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
 		return nil, nil
@@ -442,7 +448,7 @@ func makeResults(paths []string, q string, canceled func() bool) ([]result, erro
 			return []result{{kind, cleanName(kind, q), q, 1800}}, nil
 		}
 	}
-	top, err := searchIndexes(paths, q, maxLocal, canceled)
+	top, err := search(q, maxLocal, canceled)
 	if err == errCanceled {
 		return nil, err
 	}
